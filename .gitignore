@@ -1,0 +1,4 @@
+/dist/
+/.local/
+*.user
+*.pdb
