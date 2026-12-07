@@ -8,7 +8,7 @@ using System.Web.Script.Serialization;
 internal static class Program
 {
     private const string Metadata = "{\"SchemaVersion\":\"0.1.0\",\"Vendor\":\"Startup Doctor contributors\"," +
-        "\"Version\":\"v0.1.0\",\"ShortDescription\":\"Measure and prestart Docker Desktop for Windows\"}";
+        "\"Version\":\"v0.1.1\",\"ShortDescription\":\"Measure and prestart Docker Desktop for Windows\"}";
 
     private static readonly string[] DockerLongOptionsWithValue =
     {

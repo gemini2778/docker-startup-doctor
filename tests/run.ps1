@@ -96,7 +96,8 @@ try {
     Run-Test 'summarizes phases across rotated Docker logs' {
         $result = Invoke-Plugin @('report', '--log', $log, '--json')
         Assert-That ($result.Code -eq 0) "report exited $($result.Code). $($result.Error)"
-        $samples = @($result.Output | ConvertFrom-Json)
+        $decoded = ConvertFrom-Json -InputObject $result.Output
+        $samples = @($decoded)
         Assert-That ($samples.Count -eq 2) 'Expected two starts, newest first.'
         Assert-That ($samples[1].engine_listening_seconds -eq 21) 'Expected 21 seconds to the first engine socket.'
         Assert-That ($samples[1].load_containers_seconds -eq 10) 'Expected 10 seconds to load containers.'
@@ -108,7 +109,8 @@ try {
     Run-Test 'handles Docker CLI global options before the plugin name' {
         $result = Invoke-Plugin @('--config', 'E:\CLI config\startup', '-Dc', 'default', 'startup', 'report', '--log', $log, '--last', '1', '--json')
         Assert-That ($result.Code -eq 0) $result.Error
-        $samples = @($result.Output | ConvertFrom-Json)
+        $decoded = ConvertFrom-Json -InputObject $result.Output
+        $samples = @($decoded)
         Assert-That ($result.Code -eq 0 -and $samples.Count -eq 1) 'Expected exactly the latest startup.'
         Assert-That ($null -eq $samples[0].engine_listening_seconds) 'Expected the unfinished startup.'
     }
