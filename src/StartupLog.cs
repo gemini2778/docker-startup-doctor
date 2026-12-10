@@ -23,6 +23,17 @@ internal sealed class StartupSample
     internal double? LoadContainersSeconds { get { return Duration(LoadingStartedAt, LoadingEndedAt); } }
     internal double? BuildKitInitSeconds { get { return Duration(BuildKitStartedAt, BuildKitEndedAt); } }
 
+    internal object ToReport()
+    {
+        return new
+        {
+            started_at = StartedAt.ToString("o", CultureInfo.InvariantCulture),
+            engine_listening_seconds = EngineListeningSeconds,
+            load_containers_seconds = LoadContainersSeconds,
+            buildkit_init_seconds = BuildKitInitSeconds
+        };
+    }
+
     private static double? Duration(DateTimeOffset? start, DateTimeOffset? end)
     {
         if (!start.HasValue || !end.HasValue || end.Value < start.Value)
@@ -35,6 +46,12 @@ internal sealed class StartupSample
 
 internal static class StartupLog
 {
+    internal static string DefaultPath()
+    {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Docker", "log", "vm", "init.log");
+    }
+
     internal static List<StartupSample> Read(string path)
     {
         string fullPath = Path.GetFullPath(path);

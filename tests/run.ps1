@@ -9,13 +9,14 @@ $script:passed = 0
 $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ('startup-doctor-tests-' + [guid]::NewGuid().ToString('N'))
 New-Item -Path $scratch -ItemType Directory | Out-Null
 $log = Join-Path $scratch 'init.log'
+$bootLog = Join-Path $scratch 'boot.log'
 $stub = Join-Path $scratch 'docker stub.exe'
 $stderr = Join-Path $scratch 'stderr.txt'
 $trace = Join-Path $scratch 'trace.txt'
 $testEnvironment = @(
     'DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND', 'DOCKER_CONTEXT', 'DOCKER_HOST',
     'DOCKER_TLS', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH', 'DOCKER_API_VERSION',
-    'STARTUP_TEST_MODE', 'STARTUP_TEST_TRACE'
+    'STARTUP_TEST_MODE', 'STARTUP_TEST_TRACE', 'STARTUP_TEST_BOOT_LOG'
 )
 $savedEnvironment = @{}
 foreach ($name in $testEnvironment) {
@@ -60,11 +61,24 @@ function Set-StubMode {
     [System.IO.File]::Delete($trace + '.launched')
 }
 
+function Invoke-LoggedBenchmark {
+    param([string]$Mode)
+    Set-StubMode $Mode
+    Copy-Item -LiteralPath $log -Destination $bootLog -Force
+    [Environment]::SetEnvironmentVariable('STARTUP_TEST_BOOT_LOG', $bootLog)
+    try {
+        Invoke-Plugin @('benchmark', '--timeout', '5', '--log', $bootLog, '--json')
+    } finally {
+        [Environment]::SetEnvironmentVariable('STARTUP_TEST_BOOT_LOG', $null)
+    }
+}
+
 try {
     & $Compiler /nologo /target:exe "/out:$stub" (Join-Path $PSScriptRoot 'DockerStub.cs')
     if ($LASTEXITCODE -ne 0) { throw 'The Docker test stub could not be compiled.' }
     [Environment]::SetEnvironmentVariable('DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND', $stub)
     [Environment]::SetEnvironmentVariable('STARTUP_TEST_TRACE', $trace)
+    [Environment]::SetEnvironmentVariable('STARTUP_TEST_BOOT_LOG', $null)
     [Environment]::SetEnvironmentVariable('DOCKER_CONTEXT', 'some-remote-context')
     [Environment]::SetEnvironmentVariable('DOCKER_HOST', 'ssh://unused.example')
     [Environment]::SetEnvironmentVariable('DOCKER_TLS', '1')
@@ -171,12 +185,64 @@ try {
         Assert-That (Test-Path -LiteralPath ($trace + '.launched')) 'The startup request was never attempted.'
         Assert-That ($result.Code -ne 0 -and $result.Error -match 'not reachable within 1s') 'Expected the readiness deadline error.'
     }
+    Run-Test 'benchmarks a cold start and reports phases from the same run' {
+        $result = Invoke-LoggedBenchmark -Mode 'cold'
+        Assert-That ($result.Code -eq 0) "benchmark exited $($result.Code). $($result.Error)"
+        $data = ConvertFrom-Json -InputObject $result.Output
+        Assert-That ($data.already_ready -eq $false) 'Expected an observed startup.'
+        Assert-That ($data.api_ready_seconds -ge 0.05 -and $data.server_version -eq '28.5.1') 'Expected the measured API readiness.'
+        Assert-That ($data.running_containers -eq 0) 'Expected an engine-only ready state.'
+        Assert-That ($data.engine_phases.engine_listening_seconds -eq 0.05) 'Expected the fresh daemon timing.'
+        Assert-That ($data.engine_phases.load_containers_seconds -eq 0.01) 'Expected the fresh container loading time.'
+        Assert-That ($data.engine_phases.buildkit_init_seconds -eq 0.01) 'Expected the fresh BuildKit time.'
+    }
+
+    Run-Test 'benchmarks an already-ready engine without launching again' {
+        Set-StubMode 'ready'
+        $result = Invoke-Plugin @('benchmark', '--timeout', '5', '--log', $log, '--json')
+        Assert-That ($result.Code -eq 0) $result.Error
+        $data = ConvertFrom-Json -InputObject $result.Output
+        Assert-That ($data.already_ready -eq $true -and $data.running_containers -eq 3) 'Expected a ready engine and its live count.'
+        Assert-That ($null -eq $data.engine_phases) 'An earlier daemon startup cannot belong to this command.'
+        Assert-That (-not (Test-Path -LiteralPath ($trace + '.launched'))) 'An already-ready engine was launched again.'
+    }
+
+    Run-Test 'keeps the readiness measurement when no current startup is in the log' {
+        Set-StubMode 'cold'
+        $result = Invoke-Plugin @('benchmark', '--timeout', '5', '--log', $log, '--json')
+        Assert-That ($result.Code -eq 0) $result.Error
+        $data = ConvertFrom-Json -InputObject $result.Output
+        Assert-That ($data.already_ready -eq $false -and $data.api_ready_seconds -gt 0) 'Expected a readiness measurement.'
+        Assert-That ($null -eq $data.engine_phases) 'A previous daemon startup was attributed to this run.'
+    }
+
+    Run-Test 'does not replace an unfinished new startup with an older completed one' {
+        $result = Invoke-LoggedBenchmark -Mode 'cold-overlap'
+        Assert-That ($result.Code -eq 0) $result.Error
+        $data = ConvertFrom-Json -InputObject $result.Output
+        Assert-That ($data.already_ready -eq $false -and $null -eq $data.engine_phases) 'The earlier daemon was incorrectly selected.'
+    }
+
+    Run-Test 'keeps the readiness measurement when container count is unavailable' {
+        Set-StubMode 'ready-without-count'
+        $result = Invoke-Plugin @('benchmark', '--timeout', '5', '--json')
+        Assert-That ($result.Code -eq 0) $result.Error
+        $data = ConvertFrom-Json -InputObject $result.Output
+        Assert-That ($data.already_ready -eq $true -and $null -eq $data.running_containers) 'Expected the ready result with a null count.'
+    }
+
+    Run-Test 'rejects an invalid benchmark log path before invoking Docker' {
+        Set-StubMode 'ready'
+        $result = Invoke-Plugin @('benchmark', '--log', 'C:\invalid:segment\init.log')
+        Assert-That ($result.Code -eq 1 -and $result.Error -match 'startup:') 'Expected a handled argument error.'
+        Assert-That ((Get-Item -LiteralPath $trace).Length -eq 0) 'Docker was called before validating the log path.'
+    }
     Write-Output "$script:passed tests passed."
 } finally {
     foreach ($name in $testEnvironment) {
         [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
     }
-    foreach ($file in @($log, ($log + '.10'), ($log + '.2'), $stub, $stderr, $trace, ($trace + '.launched'))) {
+    foreach ($file in @($log, ($log + '.10'), ($log + '.2'), $bootLog, $stub, $stderr, $trace, ($trace + '.launched'))) {
         [System.IO.File]::Delete($file)
     }
     [System.IO.Directory]::Delete($scratch)

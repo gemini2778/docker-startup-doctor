@@ -8,7 +8,9 @@ using System.Web.Script.Serialization;
 internal static class Program
 {
     private const string Metadata = "{\"SchemaVersion\":\"0.1.0\",\"Vendor\":\"Startup Doctor contributors\"," +
-        "\"Version\":\"v0.1.1\",\"ShortDescription\":\"Measure and prestart Docker Desktop for Windows\"}";
+        "\"Version\":\"v0.2.0\",\"ShortDescription\":\"Measure and prestart Docker Desktop for Windows\"}";
+
+    private const string BenchmarkUsage = "docker startup benchmark [--timeout SECONDS] [--log PATH] [--json]";
 
     private static readonly string[] DockerLongOptionsWithValue =
     {
@@ -32,6 +34,7 @@ internal static class Program
             {
                 Console.WriteLine("Usage: docker startup report [--last N] [--log PATH] [--json]");
                 Console.WriteLine("       docker startup warmup [--timeout SECONDS]");
+                Console.WriteLine("       " + BenchmarkUsage);
                 return 0;
             }
 
@@ -41,7 +44,8 @@ internal static class Program
                     Report(command.Skip(1).ToArray());
                     break;
                 case "warmup":
-                    RunWarmup(command.Skip(1).ToArray(), configDirectory);
+                case "benchmark":
+                    RunStartup(command[0], command.Skip(1).ToArray(), configDirectory);
                     break;
                 default:
                     throw new ArgumentException("Unknown command '" + command[0] + "'. Run docker startup --help.");
@@ -62,7 +66,8 @@ internal static class Program
     private static bool IsExpected(Exception error)
     {
         return error is ArgumentException || error is IOException || error is UnauthorizedAccessException ||
-            error is InvalidOperationException || error is TimeoutException || error is Win32Exception;
+            error is InvalidOperationException || error is NotSupportedException || error is TimeoutException ||
+            error is Win32Exception;
     }
 
     private static string[] ReadPluginArguments(string[] args, out string configDirectory)
@@ -114,8 +119,7 @@ internal static class Program
 
     private static void Report(string[] options)
     {
-        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Docker", "log", "vm", "init.log");
+        string path = StartupLog.DefaultPath();
         int last = 5;
         bool json = false;
         for (int index = 0; index < options.Length; index++)
@@ -147,13 +151,7 @@ internal static class Program
             .OrderByDescending(sample => sample.StartedAt).Take(last).ToArray();
         if (json)
         {
-            var report = samples.Select(sample => new
-            {
-                started_at = sample.StartedAt.ToString("o", CultureInfo.InvariantCulture),
-                engine_listening_seconds = sample.EngineListeningSeconds,
-                load_containers_seconds = sample.LoadContainersSeconds,
-                buildkit_init_seconds = sample.BuildKitInitSeconds
-            }).ToArray();
+            var report = samples.Select(sample => sample.ToReport()).ToArray();
             Console.WriteLine(new JavaScriptSerializer().Serialize(report));
             return;
         }
@@ -176,25 +174,56 @@ internal static class Program
         Console.WriteLine("- = phase duration unavailable in the log");
     }
 
-    private static void RunWarmup(string[] options, string configDirectory)
+    private static void RunStartup(string command, string[] options, string configDirectory)
     {
-        int timeout = 240;
+        bool benchmark = command == "benchmark";
+        int timeout = benchmark ? 420 : 240;
+        string path = benchmark ? StartupLog.DefaultPath() : null;
+        bool json = false;
         for (int index = 0; index < options.Length; index++)
         {
             string option = options[index];
             if (IsHelp(option))
             {
-                Console.WriteLine("Usage: docker startup warmup [--timeout SECONDS]");
-                Console.WriteLine("Start Docker Desktop if needed and wait for its local Linux engine (default 240 seconds).");
+                if (benchmark)
+                {
+                    Console.WriteLine("Usage: " + BenchmarkUsage);
+                    Console.WriteLine("Measure Windows-side engine readiness and record startup phases and the running container count (default 420 seconds).");
+                }
+                else
+                {
+                    Console.WriteLine("Usage: docker startup warmup [--timeout SECONDS]");
+                    Console.WriteLine("Start Docker Desktop if needed and wait for its local Linux engine (default 240 seconds).");
+                }
                 return;
             }
-            if (option != "--timeout")
+            if (option == "--timeout")
             {
-                throw new ArgumentException("Unknown warmup option '" + option + "'.");
+                timeout = ReadNumber(options, ref index, 3600);
             }
-            timeout = ReadNumber(options, ref index, 3600);
+            else if (benchmark && option == "--log")
+            {
+                path = Path.GetFullPath(ReadValue(options, ref index));
+            }
+            else if (benchmark && option == "--json")
+            {
+                json = true;
+            }
+            else
+            {
+                throw new ArgumentException("Unknown " + command + " option '" + option + "'.");
+            }
         }
-        Warmup.Run(configDirectory, timeout);
+
+        var docker = new DockerCommand(configDirectory);
+        if (benchmark)
+        {
+            Benchmark.Run(docker, timeout, path, json);
+        }
+        else
+        {
+            Warmup.Run(docker, timeout, Console.Out);
+        }
     }
 
     private static bool IsHelp(string arg)
@@ -225,7 +254,7 @@ internal static class Program
         return number;
     }
 
-    private static string FormatSeconds(double? value)
+    internal static string FormatSeconds(double? value)
     {
         return value.HasValue ? value.Value.ToString("0.0", CultureInfo.InvariantCulture) + "s" : "-";
     }

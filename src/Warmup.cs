@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -10,27 +11,26 @@ internal static class Warmup
 {
     private static readonly string[] ProbeArguments =
     {
-        "--host", "npipe:////./pipe/dockerDesktopLinuxEngine", "version", "--format", "{{.Server.Version}}"
+        "version", "--format", "{{.Server.Version}}"
     };
 
-    internal static void Run(string configDirectory, int timeoutSeconds)
+    internal static WarmupMeasurement Run(DockerCommand docker, int timeoutSeconds, TextWriter output)
     {
+        DateTimeOffset startedAt = DateTimeOffset.UtcNow;
         var elapsed = Stopwatch.StartNew();
         int budget = timeoutSeconds * 1000;
-        var docker = new DockerCommand(configDirectory);
 
-        DockerResult probe = docker.Run(ProbeArguments, Math.Min(budget, 2500));
+        DockerResult probe = docker.RunOnDesktopLinux(ProbeArguments, Math.Min(budget, 2500));
         ThrowIfDenied(probe);
         if (IsReady(probe))
         {
-            ShowReady(probe, elapsed, "already reachable");
-            return;
+            return RecordReady(probe, startedAt, elapsed, true, output);
         }
 
         int remaining = Remaining(budget, elapsed);
         if (remaining > 0)
         {
-            Console.WriteLine("Requesting Docker Desktop startup...");
+            output.WriteLine("Requesting Docker Desktop startup...");
             DockerResult launch = docker.Run(new[] { "desktop", "start", "--detach" }, Math.Min(remaining, 15000));
             ThrowIfDenied(launch);
             // A timed-out CLI may have reached Desktop. Use the remaining budget to check readiness.
@@ -44,12 +44,11 @@ internal static class Warmup
 
         while ((remaining = Remaining(budget, elapsed)) > 0)
         {
-            probe = docker.Run(ProbeArguments, Math.Min(remaining, 2500));
+            probe = docker.RunOnDesktopLinux(ProbeArguments, Math.Min(remaining, 2500));
             ThrowIfDenied(probe);
             if (IsReady(probe))
             {
-                ShowReady(probe, elapsed, "reachable");
-                return;
+                return RecordReady(probe, startedAt, elapsed, false, output);
             }
             Thread.Sleep(Math.Min(Remaining(budget, elapsed), 800));
         }
@@ -68,10 +67,17 @@ internal static class Warmup
             probe.Output.TrimStart()[0] != '<';
     }
 
-    private static void ShowReady(DockerResult probe, Stopwatch elapsed, string state)
+    private static WarmupMeasurement RecordReady(DockerResult probe, DateTimeOffset startedAt, Stopwatch elapsed,
+        bool alreadyReady, TextWriter output)
     {
-        string seconds = elapsed.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture);
-        Console.WriteLine("Docker Desktop Linux engine " + state + " (" + probe.Output.Trim() + ") after " + seconds + "s.");
+        elapsed.Stop();
+        var measurement = new WarmupMeasurement(startedAt, DateTimeOffset.UtcNow, elapsed.Elapsed.TotalSeconds,
+            probe.Output.Trim(), alreadyReady);
+        string state = alreadyReady ? "already reachable" : "reachable";
+        string seconds = measurement.ElapsedSeconds.ToString("0.0", CultureInfo.InvariantCulture);
+        output.WriteLine("Docker Desktop Linux engine " + state + " (" + measurement.ServerVersion +
+            ") after " + seconds + "s.");
+        return measurement;
     }
 
     private static void ThrowIfDenied(DockerResult result)
@@ -86,14 +92,38 @@ internal static class Warmup
             details.IndexOf("permission denied", StringComparison.OrdinalIgnoreCase) >= 0 ||
             details.Contains("\u62d2\u7edd\u8bbf\u95ee"))
         {
-            throw new UnauthorizedAccessException("Docker Desktop access was denied. Run warmup in your Windows user session. " +
+            throw new UnauthorizedAccessException("Docker Desktop access was denied. Run the command in your Windows user session. " +
                 details);
         }
     }
 }
 
+internal sealed class WarmupMeasurement
+{
+    internal readonly DateTimeOffset StartedAt;
+    internal readonly DateTimeOffset ReadyAt;
+    internal readonly double ElapsedSeconds;
+    internal readonly string ServerVersion;
+    internal readonly bool AlreadyReady;
+
+    internal WarmupMeasurement(DateTimeOffset startedAt, DateTimeOffset readyAt, double elapsedSeconds,
+        string serverVersion, bool alreadyReady)
+    {
+        StartedAt = startedAt;
+        ReadyAt = readyAt;
+        ElapsedSeconds = elapsedSeconds;
+        ServerVersion = serverVersion;
+        AlreadyReady = alreadyReady;
+    }
+}
+
 internal sealed class DockerCommand
 {
+    private static readonly string[] DesktopLinuxHost =
+    {
+        "--host", "npipe:////./pipe/dockerDesktopLinuxEngine"
+    };
+
     private static readonly string[] EndpointOverrides =
     {
         "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_API_VERSION"
@@ -106,6 +136,11 @@ internal sealed class DockerCommand
     {
         executable = Environment.GetEnvironmentVariable("DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND") ?? "docker.exe";
         globalArguments = string.IsNullOrEmpty(configDirectory) ? new string[0] : new[] { "--config", configDirectory };
+    }
+
+    internal DockerResult RunOnDesktopLinux(string[] arguments, int timeoutMilliseconds)
+    {
+        return Run(DesktopLinuxHost.Concat(arguments).ToArray(), timeoutMilliseconds);
     }
 
     internal DockerResult Run(string[] arguments, int timeoutMilliseconds)
